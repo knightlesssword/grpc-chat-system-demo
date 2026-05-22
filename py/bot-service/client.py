@@ -77,7 +77,7 @@ def demo_bot_service():
         stats = stub.GetBotStats(bot_pb2.BotStatsRequest(), timeout=3)
         print(f"GetBotStats → checked={stats.messages_checked} flagged={stats.messages_flagged}")
 
-        # ── StreamBotEvents (server streaming) ───────────────────────────────
+        # ── StreamBotEvents — server streaming ───────────────────────────────
         # stub.StreamBotEvents() returns an iterator. Each iteration blocks
         # until the next message arrives from the server.
         print("StreamBotEvents → receiving stream:")
@@ -85,6 +85,152 @@ def demo_bot_service():
             print(f"  event: type={bot_pb2.BotEventType.Name(event.type)} detail={event.detail}")
 
 
+def demo_server_stream(room_id: str):
+    """
+    Python consuming a server-streaming RPC from the Go chat server.
+
+    WatchRoom keeps the HTTP/2 stream open. The Python for-loop blocks on
+    each iteration until a message arrives or the timeout expires.
+    """
+    print("\n── Python → Go: WatchRoom (server streaming) ────────────")
+    with grpc.insecure_channel("localhost:50051") as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        # timeout= applies to the whole stream lifetime, not per message.
+        stream = stub.WatchRoom(
+            chat_pb2.WatchRoomRequest(room_id=room_id, viewer_id="py-watcher"),
+            timeout=8,
+        )
+        count = 0
+        try:
+            for msg in stream:
+                # Each iteration is one server-pushed message.
+                print(f"  WatchRoom ← msg id={msg.id} sender={msg.sender_id}")
+                count += 1
+                if count >= 3:
+                    # Cancelling mid-stream: call stream.cancel() to tell the
+                    # server we're done. Server sees ctx.Done() fire.
+                    stream.cancel()
+                    break
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.CANCELLED:
+                print("  WatchRoom: cancelled by client (expected)")
+            else:
+                print(f"  WatchRoom error: {e.code()} {e.details()}")
+        print(f"  WatchRoom: received {count} messages")
+
+
+def _chunk_generator(file_id: str, data: bytes, chunk_size: int = 8):
+    """
+    Generator that yields FileChunk messages.
+
+    Client-streaming RPCs accept any iterable/generator — Python sends chunks
+    lazily rather than buffering the entire file in memory.
+    """
+    total = len(data)
+    seq = 0
+    for offset in range(0, total, chunk_size):
+        chunk = data[offset:offset + chunk_size]
+        is_last = (offset + chunk_size) >= total
+        yield chat_pb2.FileChunk(
+            file_id=file_id,
+            seq=seq,
+            data=chunk,
+            is_last=is_last,
+        )
+        seq += 1
+
+
+def demo_client_stream():
+    """
+    Python performing a client-streaming RPC to the Go chat server.
+
+    UploadFile: client streams many chunks → server returns one result.
+    The stub accepts a generator, so we never hold the whole file in memory.
+    """
+    print("\n── Python → Go: UploadFile (client streaming) ──────────")
+    with grpc.insecure_channel("localhost:50051") as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        fake_file = b"Hello, this is a fake file payload for the upload demo!"
+        chunks = list(_chunk_generator("py-file-001", fake_file))
+        print(f"  Sending {len(chunks)} chunks ({len(fake_file)} bytes total)")
+
+        # Pass the iterable directly — gRPC serialises and sends each item.
+        result = stub.UploadFile(iter(chunks), timeout=5)
+        print(f"  UploadFile ← file_id={result.file_id} chunks={result.chunks_received} bytes={result.total_bytes}")
+
+
+def _chat_sender(messages: list):
+    """Generator that yields ChatMessage objects with a short delay between each."""
+    import time
+    from google.protobuf import timestamp_pb2
+    for text in messages:
+        ts = timestamp_pb2.Timestamp()
+        ts.GetCurrentTime()
+        yield chat_pb2.ChatMessage(
+            room_id="",    # room_id is set per-call via the first message in Go
+            sender_id="py-chat-user",
+            text=text,
+            sent_at=ts,
+        )
+        time.sleep(0.3)
+
+
+def demo_bidi_stream(room_id: str):
+    """
+    Python performing a bidirectional streaming RPC with the Go chat server.
+
+    Chat: both sides send independently.
+    In Python, passing a generator handles the send side; iterating the stub
+    call handles the receive side. For true concurrency, use threads.
+    """
+    print("\n── Python → Go: Chat (bidirectional streaming) ──────────")
+    import threading
+    from google.protobuf import timestamp_pb2
+
+    with grpc.insecure_channel("localhost:50051") as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        outgoing = [
+            chat_pb2.ChatMessage(room_id=room_id, sender_id="py-chat-user",
+                                  text="Hi from Python!", sent_at=_now_ts()),
+            chat_pb2.ChatMessage(room_id=room_id, sender_id="py-chat-user",
+                                  text="bidi streaming works!", sent_at=_now_ts()),
+        ]
+
+        # Python gRPC bidi: pass a generator for sends, iterate the call for receives.
+        # Both happen in the same call — the generator drives sending while
+        # the for-loop drives receiving.
+        stream = stub.Chat(iter(outgoing), timeout=8)
+
+        try:
+            for msg in stream:
+                print(f"  Chat ← sender={msg.sender_id} text={msg.text!r}")
+        except grpc.RpcError as e:
+            if e.code() not in (grpc.StatusCode.CANCELLED, grpc.StatusCode.OK):
+                print(f"  Chat error: {e.code()} {e.details()}")
+
+        print("  Chat: stream ended")
+
+
+def _now_ts():
+    from google.protobuf import timestamp_pb2
+    ts = timestamp_pb2.Timestamp()
+    ts.GetCurrentTime()
+    return ts
+
+
 if __name__ == "__main__":
+    import sys
     demo_chat_service()
     demo_bot_service()
+
+    # Streaming demos require a room — reuse the one created in demo_chat_service.
+    # Pass a room_id on the command line to test, e.g.:
+    #   venv/Scripts/python bot-service/client.py room-abc123
+    room_id = sys.argv[1] if len(sys.argv) > 1 else ""
+    if room_id:
+        demo_client_stream()
+        demo_server_stream(room_id)
+        demo_bidi_stream(room_id)
