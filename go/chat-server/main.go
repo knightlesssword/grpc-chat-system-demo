@@ -165,4 +165,7 @@ func runDemos() {
 	client.DemoCancellation(chatClient, room.Id)
 	client.DemoMetadata(chatClient, room.Id)
 	client.DemoOutgoingHeader(chatClient, room.Id)
+
+	// Demo 7: error handling — status codes + rich details (Phase 7).
+	client.DemoErrorHandling(chatClient)
 }

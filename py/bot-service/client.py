@@ -223,6 +223,46 @@ def _now_ts():
     return ts
 
 
+def demo_error_handling():
+    """
+    Demonstrates structured gRPC error inspection in Python.
+
+    Every gRPC error is a grpc.RpcError. The key methods:
+      e.code()    → grpc.StatusCode enum  (compare with grpc.StatusCode.NOT_FOUND)
+      e.details() → str                   (the message string from the server)
+
+    For rich errors with proto details, you need grpcio-status:
+      from grpc_status import rpc_status
+      st = rpc_status.from_call(e)  → google.rpc.Status proto
+      for detail in st.details:     → unpack Any messages
+
+    We demonstrate the common patterns without grpcio-status for simplicity.
+    """
+    print("\n── Python error handling demo ────────────────────────────")
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        cases = [
+            ("CreateRoom empty name",  lambda: stub.CreateRoom(
+                chat_pb2.CreateRoomRequest(name=""), timeout=3)),
+            ("GetRoom bad id",         lambda: stub.GetRoom(
+                chat_pb2.GetRoomRequest(room_id="nope"), timeout=3)),
+            ("GetUser unknown",        lambda: stub.GetUser(
+                chat_pb2.GetUserRequest(user_id="ghost"), timeout=3)),
+            ("SendMessage no sender",  lambda: stub.SendMessage(
+                chat_pb2.SendMessageRequest(room_id="r", sender_id=""), timeout=3)),
+        ]
+
+        for label, call in cases:
+            try:
+                call()
+                print(f"  {label:<30} → OK (unexpected)")
+            except grpc.RpcError as e:
+                # e.code() is a grpc.StatusCode enum value.
+                # e.details() is the human-readable message string.
+                print(f"  {label:<30} → {e.code().name}: {e.details()}")
+
+
 def demo_deadline():
     """
     Demonstrates per-call deadlines (timeout=) in Python gRPC.
@@ -293,6 +333,7 @@ if __name__ == "__main__":
     import sys
     demo_chat_service()
     demo_bot_service()
+    demo_error_handling()
     demo_deadline()
 
     # Streaming + metadata demos require a room_id.

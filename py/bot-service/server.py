@@ -69,6 +69,12 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
         if req_id:
             print(f"[BotService] ModerateMessage x-request-id={req_id}")
 
+        # Validate input — return INVALID_ARGUMENT if the message is missing.
+        # context.abort() raises an RpcError on the client with the given code.
+        # It is the Python equivalent of returning status.Errorf(...) in Go.
+        if not request.message.id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "message.id must not be empty")
+
         stats["checked"] += 1
         msg = request.message
 
@@ -111,6 +117,18 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
     def GetBotStats(self, request, context):
         """
         Unary RPC — returns accumulated moderation statistics.
+
+        ── Python rich errors ────────────────────────────────────────────────
+        Python grpcio does not yet expose a first-class WithDetails() API in
+        the same way as Go. The standard approach is to use context.abort()
+        for simple errors, or context.abort_with_status() with a Status object
+        built from the google-rpc-status library for rich error payloads.
+
+        For this project we demonstrate the common patterns:
+          - context.abort(code, message)          → simple typed error
+          - context.set_code() + context.set_details() → same, split across two calls
+          - context.abort_with_status(status)     → for rich Status with details
+                                                     (requires grpcio-status package)
         """
         print(f"[BotService] GetBotStats → {stats}")
 

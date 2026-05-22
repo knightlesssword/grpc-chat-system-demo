@@ -16,16 +16,15 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	botpb  "learngrpc/chat/gen/bot"
-	pb     "learngrpc/chat/gen/chat"
+	botpb "learngrpc/chat/gen/bot"
+	pb    "learngrpc/chat/gen/chat"
 )
 
 // CreateRoom creates a new chat room and stores it in memory.
 func (s *ChatServer) CreateRoom(ctx context.Context, req *pb.CreateRoomRequest) (*pb.Room, error) {
 	if req.Name == "" {
-		// status.Errorf returns an error with a gRPC status code.
-		// The client receives this code intact — no generic "500 Internal Error".
-		return nil, status.Errorf(codes.InvalidArgument, "room name is required")
+		// Rich error: client can inspect the field name programmatically.
+		return nil, ErrInvalidField("name", "room name must not be empty")
 	}
 
 	room := &pb.Room{
@@ -47,7 +46,7 @@ func (s *ChatServer) CreateRoom(ctx context.Context, req *pb.CreateRoomRequest) 
 // GetRoom retrieves a room by ID.
 func (s *ChatServer) GetRoom(ctx context.Context, req *pb.GetRoomRequest) (*pb.Room, error) {
 	if req.RoomId == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "room_id is required")
+		return nil, ErrInvalidField("room_id", "room_id must not be empty")
 	}
 
 	s.store.mu.RLock()
@@ -55,8 +54,7 @@ func (s *ChatServer) GetRoom(ctx context.Context, req *pb.GetRoomRequest) (*pb.R
 	s.store.mu.RUnlock()
 
 	if !ok {
-		// NotFound is the canonical code when the resource doesn't exist.
-		return nil, status.Errorf(codes.NotFound, "room %q not found", req.RoomId)
+		return nil, ErrNotFound("Room", req.RoomId, "room does not exist; create it first with CreateRoom")
 	}
 	return room, nil
 }
@@ -70,15 +68,18 @@ func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest
 		s.log("SendMessage", "x-request-id=%s x-room-id=%s", requestID, roomIDMeta)
 	}
 
-	if req.RoomId == "" || req.SenderId == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "room_id and sender_id are required")
+	if req.RoomId == "" {
+		return nil, ErrInvalidField("room_id", "room_id must not be empty")
+	}
+	if req.SenderId == "" {
+		return nil, ErrInvalidField("sender_id", "sender_id must not be empty")
 	}
 
 	s.store.mu.RLock()
 	room, ok := s.store.rooms[req.RoomId]
 	s.store.mu.RUnlock()
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "room %q not found", req.RoomId)
+		return nil, ErrNotFound("Room", req.RoomId, "send to a room that exists")
 	}
 
 	msg := &pb.Message{
@@ -126,7 +127,7 @@ func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest
 // GetUser retrieves a user by ID.
 func (s *ChatServer) GetUser(ctx context.Context, req *pb.GetUserRequest) (*pb.User, error) {
 	if req.UserId == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "user_id is required")
+		return nil, ErrInvalidField("user_id", "user_id must not be empty")
 	}
 
 	s.store.mu.RLock()
@@ -134,7 +135,7 @@ func (s *ChatServer) GetUser(ctx context.Context, req *pb.GetUserRequest) (*pb.U
 	s.store.mu.RUnlock()
 
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "user %q not found", req.UserId)
+		return nil, ErrNotFound("User", req.UserId, "user does not exist")
 	}
 	return user, nil
 }
