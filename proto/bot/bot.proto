@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package bot;
+
+option go_package = "learngrpc/chat/gen/bot";
+
+// Import a message from another .proto file. protoc resolves this relative to
+// --proto_path, so we pass proto/ as the root and import by path within it.
+import "chat/chat.proto";
+import "google/protobuf/timestamp.proto";
+
+// ── Enums ────────────────────────────────────────────────────────────────────
+
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;
+  VERDICT_CLEAN       = 1; // message passed moderation
+  VERDICT_FLAGGED     = 2; // needs human review
+  VERDICT_BLOCKED     = 3; // message rejected outright
+}
+
+enum BotEventType {
+  BOT_EVENT_UNSPECIFIED  = 0;
+  BOT_EVENT_MESSAGE_FLAGGED = 1;
+  BOT_EVENT_USER_WARNED  = 2;
+  BOT_EVENT_AUTO_REPLY   = 3;
+}
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+
+message ModerateRequest {
+  // Reusing chat.Message directly — no need to duplicate fields.
+  // This is why sharing proto/ across services is valuable.
+  chat.Message message = 1;
+}
+
+message ModerationResult {
+  string  message_id = 1;
+  Verdict verdict    = 2;
+  string  reason     = 3; // human-readable explanation
+  // repeated: zero or more matched rule names
+  repeated string matched_rules = 4;
+}
+
+message BotStatsRequest {
+  // empty request — no parameters needed
+}
+
+message BotStatsResponse {
+  int64 messages_checked  = 1;
+  int64 messages_flagged  = 2;
+  int64 messages_blocked  = 3;
+  google.protobuf.Timestamp since = 4;
+}
+
+message BotEventRequest {
+  string room_id = 1; // subscribe to events for this room, or empty for all
+}
+
+// BotEvent is what the server streams back in StreamBotEvents.
+message BotEvent {
+  BotEventType type      = 1;
+  string       room_id   = 2;
+  string       detail    = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+}
+
+// ── Service ──────────────────────────────────────────────────────────────────
+
+service BotService {
+  // Unary: Go chat server calls this for each message when moderation is on.
+  rpc ModerateMessage(ModerateRequest) returns (ModerationResult);
+
+  // Unary: anyone can query bot statistics.
+  rpc GetBotStats(BotStatsRequest) returns (BotStatsResponse);
+
+  // Server streaming: subscribers receive a live feed of bot events.
+  // The Python bot server pushes events; the Go chat server subscribes.
+  rpc StreamBotEvents(BotEventRequest) returns (stream BotEvent);
+}

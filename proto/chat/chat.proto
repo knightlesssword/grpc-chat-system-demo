@@ -1,0 +1,197 @@
+// proto3 is the current standard. proto2 required explicit optional/required
+// on every field; proto3 makes all fields optional by default.
+syntax = "proto3";
+
+package chat;
+
+// go_package tells protoc-gen-go where to write the generated file and what
+// import path Go code should use to import it.
+option go_package = "learngrpc/chat/gen/chat";
+
+// python uses the package name from the directory layout — no extra option needed.
+
+// Well-known type: google's pre-built Timestamp message. Using it instead of a
+// raw int64 makes the intent clear and interoperates with JSON serialisation.
+import "google/protobuf/timestamp.proto";
+
+// ── Enums ────────────────────────────────────────────────────────────────────
+
+// Enums must start at 0. The 0 value is the "unknown/unset" sentinel.
+enum RoomType {
+  ROOM_TYPE_UNSPECIFIED = 0;
+  ROOM_TYPE_PUBLIC      = 1;
+  ROOM_TYPE_PRIVATE     = 2;
+  ROOM_TYPE_DIRECT      = 3; // 1-to-1 DM
+}
+
+enum MessageStatus {
+  MESSAGE_STATUS_UNSPECIFIED = 0;
+  MESSAGE_STATUS_SENT        = 1;
+  MESSAGE_STATUS_DELIVERED   = 2;
+  MESSAGE_STATUS_READ        = 3;
+}
+
+// ── Messages ─────────────────────────────────────────────────────────────────
+
+message User {
+  string id          = 1; // field numbers 1-15 use 1 byte on the wire (prefer for hot fields)
+  string username    = 2;
+  string display_name = 3;
+  bool   is_online   = 4;
+  google.protobuf.Timestamp joined_at = 5;
+}
+
+// Nested message: RoomConfig is only meaningful inside a Room context.
+message RoomConfig {
+  int32 max_members     = 1;
+  bool  allow_bots      = 2;
+  bool  moderation_on   = 3; // if true, Go server will call Python bot for every message
+}
+
+message Room {
+  string     id      = 1;
+  string     name    = 2;
+  RoomType   type    = 3;
+  RoomConfig config  = 4; // nested message
+  // repeated = zero or more values, ordered. Equivalent to a slice in Go / list in Python.
+  repeated string member_ids = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+// oneof: only one of the listed fields may be set at a time.
+// Useful for polymorphic content without defining a separate message per type.
+message MessageContent {
+  oneof content {
+    string text     = 1; // plain text message
+    FileRef file    = 2; // file attachment (see below)
+    string gif_url  = 3; // giphy-style gif
+  }
+}
+
+// A reference to an uploaded file (used inside MessageContent.oneof).
+message FileRef {
+  string file_id   = 1;
+  string filename  = 2;
+  int64  size_bytes = 3;
+  string mime_type = 4;
+}
+
+message Message {
+  string         id         = 1;
+  string         room_id    = 2;
+  string         sender_id  = 3;
+  MessageContent content    = 4; // oneof lives inside this wrapper
+  MessageStatus  status     = 5;
+  // map<key_type, value_type>: emoji → count. Key must be a scalar type.
+  map<string, int32> reactions = 6;
+  // repeated string for arbitrary tags (e.g. "pinned", "bot-generated")
+  repeated string tags = 7;
+  google.protobuf.Timestamp sent_at = 8;
+
+  // reserved: field numbers 9 and 10 were used in an older version of this
+  // schema and removed. Reserving them prevents accidental reuse, which would
+  // silently corrupt old clients still sending those fields.
+  reserved 9, 10;
+  // reserved names: same reason — prevent reusing the old field names.
+  reserved "edited_by", "thread_id";
+}
+
+// FileChunk is used in the client-streaming UploadFile RPC.
+// Large files are split into chunks and streamed one chunk at a time.
+message FileChunk {
+  string file_id  = 1; // same ID across all chunks for this upload
+  int32  seq      = 2; // chunk sequence number (0-indexed)
+  bytes  data     = 3; // raw bytes of this chunk
+  bool   is_last  = 4; // true on the final chunk
+}
+
+message UploadResult {
+  string file_id    = 1;
+  int64  total_bytes = 2;
+  int32  chunks_received = 3;
+}
+
+// ── Request / Response wrappers ───────────────────────────────────────────────
+// gRPC convention: every RPC has its own request and response message.
+// This makes it easy to add fields later without breaking existing callers.
+
+message CreateRoomRequest {
+  string   name   = 1;
+  RoomType type   = 2;
+  RoomConfig config = 3;
+}
+
+message GetRoomRequest {
+  string room_id = 1;
+}
+
+message SendMessageRequest {
+  string         room_id   = 1;
+  string         sender_id = 2;
+  MessageContent content   = 3;
+}
+
+message SendMessageResponse {
+  string  message_id = 1;
+  MessageStatus status = 2;
+}
+
+message GetUserRequest {
+  string user_id = 1;
+}
+
+message WatchRoomRequest {
+  string room_id  = 1;
+  string viewer_id = 2; // who is watching
+}
+
+// ChatMessage is used in the bidi Chat RPC — client and server both send this.
+message ChatMessage {
+  string room_id   = 1;
+  string sender_id = 2;
+  string text      = 3;
+  google.protobuf.Timestamp sent_at = 4;
+}
+
+message GetRoomSummaryRequest {
+  string room_id = 1;
+}
+
+message RoomSummary {
+  string room_id      = 1;
+  int32  member_count = 2;
+  int32  message_count = 3;
+  Message last_message = 4;
+}
+
+// ── Service ──────────────────────────────────────────────────────────────────
+
+service ChatService {
+  // ── Unary RPCs ─────────────────────────────────────────────────────────────
+  // One request → one response. Like a normal function call over the network.
+
+  rpc CreateRoom(CreateRoomRequest)   returns (Room);
+  rpc GetRoom(GetRoomRequest)         returns (Room);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc GetUser(GetUserRequest)         returns (User);
+
+  // ── Server streaming ───────────────────────────────────────────────────────
+  // One request → stream of responses. Server pushes messages as they arrive.
+  // Client reads until the server closes the stream (or client cancels).
+
+  rpc WatchRoom(WatchRoomRequest) returns (stream Message);
+
+  // ── Client streaming ───────────────────────────────────────────────────────
+  // Stream of requests → one response. Client sends chunks; server replies once done.
+
+  rpc UploadFile(stream FileChunk) returns (UploadResult);
+
+  // ── Bidirectional streaming ────────────────────────────────────────────────
+  // Stream of requests ↔ stream of responses. Both sides send independently.
+  // Neither has to wait for the other. True full-duplex.
+
+  rpc Chat(stream ChatMessage) returns (stream ChatMessage);
+
+  // Used in Phase 15 (patterns) — aggregates room data from multiple sources.
+  rpc GetRoomSummary(GetRoomSummaryRequest) returns (RoomSummary);
+}
