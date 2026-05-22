@@ -13,6 +13,7 @@ import os
 # gen/ must be on sys.path — see server.py comment for explanation.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'gen'))
 
+import uuid
 import grpc
 from chat import chat_pb2, chat_pb2_grpc
 from bot  import bot_pb2,  bot_pb2_grpc
@@ -222,16 +223,83 @@ def _now_ts():
     return ts
 
 
+def demo_deadline():
+    """
+    Demonstrates per-call deadlines (timeout=) in Python gRPC.
+
+    timeout= is in seconds. The deadline is propagated to the server inside
+    the grpc-timeout HTTP/2 header so the server can honour it too.
+    """
+    print("\n── Python deadline demo ──────────────────────────────────")
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        # Tiny timeout — will almost certainly expire.
+        try:
+            stub.GetRoom(chat_pb2.GetRoomRequest(room_id="any"), timeout=0.001)
+        except grpc.RpcError as e:
+            print(f"  timeout=0.001s → {e.code().name}: {e.details()}")
+
+        # Reasonable timeout.
+        try:
+            stub.GetUser(chat_pb2.GetUserRequest(user_id="user-1"), timeout=3)
+            print("  timeout=3s → OK")
+        except grpc.RpcError as e:
+            print(f"  timeout=3s → {e.code().name}")
+
+
+def demo_metadata(room_id: str):
+    """
+    Demonstrates attaching outgoing metadata to a call and reading trailers.
+
+    In Python:
+      metadata=[(key, value), ...]  attaches call headers (sent to server).
+      call.trailing_metadata()      reads trailers after the call completes.
+
+    For unary calls the trailing_metadata() is on the RpcError or the future.
+    The cleanest way is to use the stub's .with_call() variant which returns
+    (response, call) — the call object has .trailing_metadata().
+    """
+    print("\n── Python metadata demo ──────────────────────────────────")
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        # Attach outgoing metadata: list of (key, value) tuples.
+        # Keys must be lowercase; binary keys end in "-bin".
+        outgoing_meta = [
+            ("x-request-id", str(uuid.uuid4())),
+            ("x-room-id",    room_id),
+        ]
+
+        # with_call() returns (response, grpc.Call).
+        # The Call object exposes .initial_metadata() and .trailing_metadata().
+        resp, call = stub.SendMessage.with_call(
+            chat_pb2.SendMessageRequest(
+                room_id=room_id,
+                sender_id="user-2",
+                content=chat_pb2.MessageContent(text="py metadata demo"),
+            ),
+            timeout=3,
+            metadata=outgoing_meta,
+        )
+        print(f"  SendMessage → message_id={resp.message_id}")
+
+        # Read trailers the server set via grpc.SetTrailer(ctx, ...).
+        for k, v in call.trailing_metadata():
+            print(f"  trailer {k} = {v}")
+
+
 if __name__ == "__main__":
     import sys
     demo_chat_service()
     demo_bot_service()
+    demo_deadline()
 
-    # Streaming demos require a room — reuse the one created in demo_chat_service.
-    # Pass a room_id on the command line to test, e.g.:
-    #   venv/Scripts/python bot-service/client.py room-abc123
+    # Streaming + metadata demos require a room_id.
+    # Pass one on the command line:  venv/Scripts/python bot-service/client.py <room-id>
     room_id = sys.argv[1] if len(sys.argv) > 1 else ""
     if room_id:
+        demo_metadata(room_id)
         demo_client_stream()
         demo_server_stream(room_id)
         demo_bidi_stream(room_id)

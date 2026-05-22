@@ -25,6 +25,7 @@ from google.protobuf import timestamp_pb2
 from bot import bot_pb2, bot_pb2_grpc
 from chat import chat_pb2
 from config import SERVER_OPTIONS, CHANNEL_OPTIONS
+from metadata import extract_incoming, set_trailer
 
 # ── In-memory counters ────────────────────────────────────────────────────────
 
@@ -59,6 +60,12 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
         request: bot_pb2.ModerateRequest  (contains a chat_pb2.Message)
         returns: bot_pb2.ModerationResult
         """
+        # Read metadata the caller attached (e.g. x-request-id from Go).
+        incoming = extract_incoming(context)
+        req_id = incoming.get("x-request-id", "")
+        if req_id:
+            print(f"[BotService] ModerateMessage x-request-id={req_id}")
+
         stats["checked"] += 1
         msg = request.message
 
@@ -87,6 +94,9 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
 
         reason = ", ".join(matched_rules) if matched_rules else "ok"
         print(f"[BotService] ModerateMessage msg={msg.id} verdict={bot_pb2.Verdict.Name(verdict)} reason={reason}")
+
+        # Attach trailing metadata — client can read this after the call returns.
+        set_trailer(context, x_verdict=bot_pb2.Verdict.Name(verdict), x_rules_checked=str(len(matched_rules)))
 
         return bot_pb2.ModerationResult(
             message_id=msg.id,

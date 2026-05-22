@@ -111,4 +111,12 @@ func runStreamingDemos() {
 
 	// Demo 4: bidirectional streaming (chat).
 	client.DemoBidiStream(chatClient, room.Id)
+
+	// Demo 5: deadlines and cancellation (Phase 5).
+	client.DemoDeadline(chatClient, room.Id)
+	client.DemoCancellation(chatClient, room.Id)
+
+	// Demo 6: metadata headers and trailers (Phase 5).
+	client.DemoMetadata(chatClient, room.Id)
+	client.DemoOutgoingHeader(chatClient, room.Id)
 }

@@ -106,10 +106,15 @@ func ClientOptions(extraOpts ...grpc.DialOption) []grpc.DialOption {
 
 		// ── Keepalive: client parameters ──────────────────────────────────────
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                20 * time.Second, // send PING every 20s of idle
-			Timeout:             5 * time.Second,  // close if no PING ack within 5s
-			PermitWithoutStream: true,             // keep warm even with no active RPCs
+			Time:                20 * time.Second,
+			Timeout:             5 * time.Second,
+			PermitWithoutStream: true,
 		}),
+
+		// ── Retry + load balancing via service config ─────────────────────────
+		// Applied when no config is delivered by the name resolver.
+		// See service_config.go for the full JSON and field explanations.
+		grpc.WithDefaultServiceConfig(DefaultServiceConfig),
 	}
 
 	return append(base, extraOpts...)

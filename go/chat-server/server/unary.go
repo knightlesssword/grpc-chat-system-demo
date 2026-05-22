@@ -64,6 +64,12 @@ func (s *ChatServer) GetRoom(ctx context.Context, req *pb.GetRoomRequest) (*pb.R
 // SendMessage appends a message to the room's message list.
 // If moderation is enabled on the room, it calls the Python bot service first.
 func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
+	// Read metadata the client attached to this call.
+	requestID, roomIDMeta := ExtractIncomingMeta(ctx)
+	if requestID != "" {
+		s.log("SendMessage", "x-request-id=%s x-room-id=%s", requestID, roomIDMeta)
+	}
+
 	if req.RoomId == "" || req.SenderId == "" {
 		return nil, status.Errorf(codes.InvalidArgument, "room_id and sender_id are required")
 	}
@@ -105,6 +111,11 @@ func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest
 	s.store.mu.Unlock()
 
 	s.fanout(req.RoomId, msg) // notify active WatchRoom streams (added in Phase 3)
+
+	// Attach a trailer so the client can read it after the call returns.
+	// Trailers are the right place for values that are only known after
+	// processing (e.g. server-side processing time, cache hit/miss).
+	SetTrailer(ctx, "x-message-id", msg.Id, "x-moderated", "false")
 
 	return &pb.SendMessageResponse{
 		MessageId: msg.Id,
