@@ -15,16 +15,19 @@ import os
 # (package-relative), not "from gen.chat import chat_pb2".
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'gen'))
 
+import signal
 import time
 from concurrent import futures
 from datetime import datetime, timezone
 
 import grpc
 from google.protobuf import timestamp_pb2
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 from bot import bot_pb2, bot_pb2_grpc
 from chat import chat_pb2
 from config import SERVER_OPTIONS, CHANNEL_OPTIONS
+from interceptor import LoggingInterceptor
 from metadata import extract_incoming, set_trailer
 
 # ── In-memory counters ────────────────────────────────────────────────────────
@@ -160,25 +163,47 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
 # ── Server startup ────────────────────────────────────────────────────────────
 
 def serve():
-    # ThreadPoolExecutor: Python's gRPC server runs each RPC in a thread from
-    # this pool. max_workers controls max concurrency.
-    # options= applies the HTTP/2 keepalive and message-size settings.
+    # ── Build server with interceptor chain ────────────────────────────────────
+    # interceptors= list is applied left-to-right (leftmost = outermost).
+    # Phase 9 will prepend an auth interceptor before LoggingInterceptor.
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=10),
         options=SERVER_OPTIONS,
+        interceptors=[LoggingInterceptor()],
     )
 
+    # ── Register services ───────────────────────────────────────────────────────
     bot_pb2_grpc.add_BotServiceServicer_to_server(BotServicer(), server)
+
+    # Health checking — same protocol as Go; grpcurl and proxies use this.
+    # health.HealthServicer() is the standard implementation from grpcio-health-checking.
+    health_servicer = health.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
+    health_servicer.set("bot.BotService", health_pb2.HealthCheckResponse.SERVING)
 
     addr = "[::]:50052"
     server.add_insecure_port(addr)
     server.start()
     print(f"→ Bot gRPC server listening on {addr}")
 
+    # ── Graceful shutdown on SIGINT / SIGTERM ───────────────────────────────────
+    # signal.signal() registers a handler that runs in the main thread.
+    # server.stop(grace=N) stops accepting new RPCs and waits up to N seconds
+    # for in-flight RPCs to complete before closing connections.
+    def _shutdown(signum, frame):
+        print(f"\n→ Bot service: shutdown signal ({signum}) — draining...")
+        health_servicer.set("bot.BotService", health_pb2.HealthCheckResponse.NOT_SERVING)
+        server.stop(grace=10)   # 10-second drain window
+
+    signal.signal(signal.SIGINT,  _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
     # Demo: call the Go chat server as a CLIENT from Python at startup.
     _demo_call_go_server()
 
     server.wait_for_termination()
+    print("→ Bot service stopped cleanly")
 
 
 def _demo_call_go_server():

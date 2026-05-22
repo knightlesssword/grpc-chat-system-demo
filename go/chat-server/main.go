@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -20,18 +23,17 @@ import (
 	chatpb  "learngrpc/chat/gen/chat"
 	"learngrpc/chat/chat-server/client"
 	"learngrpc/chat/chat-server/config"
+	"learngrpc/chat/chat-server/interceptor"
 	"learngrpc/chat/chat-server/server"
 )
 
 const (
-	chatAddr = ":50051" // this server listens here
-	botAddr  = "localhost:50052" // Python bot service address
+	chatAddr = ":50051"
+	botAddr  = "localhost:50052"
 )
 
 func main() {
 	// ── 1. Connect to the Python bot service (Go as gRPC client) ─────────────
-	// ClientOptions() bundles keepalive + message-size limits.
-	// insecure.NewCredentials() is appended here; Phase 9 replaces it with TLS.
 	botOpts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
 	botConn, err := grpc.NewClient(botAddr, botOpts...)
 	var botClient botpb.BotServiceClient
@@ -41,48 +43,101 @@ func main() {
 		botClient = botpb.NewBotServiceClient(botConn)
 		defer botConn.Close()
 		fmt.Printf("→ Bot client ready (targeting %s)\n", botAddr)
-
-		// Demo call to Python from Go at startup.
 		client.DemoGetBotStats(botClient)
 	}
 
-	// ── 2. Create the gRPC server ─────────────────────────────────────────────
-	// ServerOptions() provides keepalive + message-size limits.
-	// Phase 6 will append interceptor options here.
-	grpcServer := grpc.NewServer(config.ServerOptions()...)
+	// ── 2. Build server options: base config + interceptor chain ──────────────
+	//
+	// Interceptors are added as ServerOptions alongside keepalive and size limits.
+	// ChainUnaryInterceptor / ChainStreamInterceptor accept multiple interceptors
+	// and compose them left-to-right: first listed = outermost = runs first.
+	//
+	// Chain order here: UnaryLogger wraps every unary call.
+	// Phase 9 will prepend an auth interceptor so auth runs before logging.
+	srvOpts := append(
+		config.ServerOptions(),
+		grpc.ChainUnaryInterceptor(
+			interceptor.UnaryLogger(),
+		),
+		grpc.ChainStreamInterceptor(
+			interceptor.StreamLogger(),
+		),
+	)
 
-	// Register our ChatService implementation.
+	grpcServer := grpc.NewServer(srvOpts...)
+
+	// ── 3. Register services ──────────────────────────────────────────────────
 	chatServer := server.New(botClient)
 	chatpb.RegisterChatServiceServer(grpcServer, chatServer)
 
-	// Server reflection lets tools like grpcurl discover services without
-	// knowing the .proto files in advance.
+	// Health checking — lets grpcurl / k8s probes / Envoy check server status.
+	healthSrv := server.NewHealthServer(grpcServer)
+	_ = healthSrv // use healthSrv.SetServingStatus() to flip status at runtime
+
+	// Reflection — lets grpcurl list and call services without .proto files.
+	// Already registered in Phase 2; kept here for visibility.
 	reflection.Register(grpcServer)
 
-	// ── 3. Start listening ────────────────────────────────────────────────────
+	// ── 4. Start listening ────────────────────────────────────────────────────
 	lis, err := net.Listen("tcp", chatAddr)
 	if err != nil {
 		log.Fatalf("failed to listen on %s: %v", chatAddr, err)
 	}
-
 	fmt.Printf("→ Chat gRPC server listening on %s\n", chatAddr)
 
-	// Run streaming demos in the background after a short delay so the server
-	// is ready. In production you'd have a separate client binary.
-	go runStreamingDemos()
+	// ── 5. Graceful shutdown ──────────────────────────────────────────────────
+	//
+	// signal.NotifyContext cancels the returned context when SIGINT or SIGTERM
+	// arrives (Ctrl-C or `kill <pid>`).
+	//
+	// GracefulStop() stops accepting new RPCs immediately and waits for all
+	// in-flight RPCs to complete before returning. If you need a hard deadline
+	// on the drain period, call Stop() after a timeout (see the goroutine below).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if err := grpcServer.Serve(lis); err != nil {
-		log.Fatalf("server exited with error: %v", err)
+	go func() {
+		if err := grpcServer.Serve(lis); err != nil {
+			log.Printf("server stopped: %v", err)
+		}
+	}()
+
+	// Run demo calls in the background once the server is ready.
+	go runDemos()
+
+	// Block until signal arrives.
+	<-ctx.Done()
+	fmt.Println("\n→ Shutdown signal received — draining in-flight RPCs...")
+
+	// Mark service as NOT_SERVING so load balancers stop routing new traffic
+	// before we actually stop.
+	healthSrv.SetServingStatus("chat.ChatService", 0) // 0 = NOT_SERVING
+
+	// Give in-flight RPCs up to 10 seconds to finish, then force-stop.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer drainCancel()
+
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		fmt.Println("→ Server shut down cleanly")
+	case <-drainCtx.Done():
+		fmt.Println("→ Drain timeout — forcing stop")
+		grpcServer.Stop()
 	}
 }
 
-func runStreamingDemos() {
-	time.Sleep(500 * time.Millisecond) // let the server finish starting
+func runDemos() {
+	time.Sleep(500 * time.Millisecond)
 
 	chatClient, conn := client.NewChatClient(chatAddr)
 	defer conn.Close()
 
-	// Create a room to use in demos.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	room, err := chatClient.CreateRoom(ctx, &chatpb.CreateRoomRequest{
 		Name: "demo-room",
@@ -94,10 +149,8 @@ func runStreamingDemos() {
 		return
 	}
 
-	// Demo 1: client streaming (upload).
 	client.DemoClientStream(chatClient)
 
-	// Demo 2: send a message so WatchRoom has something to receive.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
 	chatClient.SendMessage(ctx2, &chatpb.SendMessageRequest{
 		RoomId:   room.Id,
@@ -106,17 +159,10 @@ func runStreamingDemos() {
 	})
 	cancel2()
 
-	// Demo 3: server streaming (watch room — reads backfill message).
 	client.DemoServerStream(chatClient, room.Id, 1)
-
-	// Demo 4: bidirectional streaming (chat).
 	client.DemoBidiStream(chatClient, room.Id)
-
-	// Demo 5: deadlines and cancellation (Phase 5).
 	client.DemoDeadline(chatClient, room.Id)
 	client.DemoCancellation(chatClient, room.Id)
-
-	// Demo 6: metadata headers and trailers (Phase 5).
 	client.DemoMetadata(chatClient, room.Id)
 	client.DemoOutgoingHeader(chatClient, room.Id)
 }

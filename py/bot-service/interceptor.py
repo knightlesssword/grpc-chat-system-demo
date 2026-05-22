@@ -1,0 +1,120 @@
+"""
+interceptor.py — Python gRPC server interceptor for logging.
+
+── Python interceptor API ────────────────────────────────────────────────────
+
+Python gRPC uses a different shape from Go. There is no separate
+StreamServerInterceptor — all calls go through a single interceptor class
+that receives a `handler_call_details` object describing the method.
+
+The interceptor must implement:
+    intercept_service(continuation, handler_call_details) -> grpc.RpcMethodHandler
+
+`continuation` is the next interceptor (or the actual handler) in the chain.
+Call continuation(handler_call_details) to get the original handler, then wrap
+its callable to inject your logic.
+
+RpcMethodHandler has separate fields per call type:
+    unary_unary       — unary RPC
+    unary_stream      — server streaming
+    stream_unary      — client streaming
+    stream_stream     — bidirectional streaming
+
+We wrap whichever field is set on the handler.
+
+── Chaining multiple interceptors in Python ─────────────────────────────────
+
+Python grpc.server() accepts a list of interceptors (applied left-to-right,
+same as Go's ChainUnaryInterceptor). Pass them as:
+    grpc.server(..., interceptors=[LoggingInterceptor(), AuthInterceptor()])
+"""
+
+import time
+import grpc
+from metadata import extract_incoming
+
+
+class LoggingInterceptor(grpc.ServerInterceptor):
+    """Logs every RPC: method, duration, and outcome."""
+
+    def intercept_service(self, continuation, handler_call_details):
+        # Get the real handler from the next interceptor / actual implementation.
+        handler = continuation(handler_call_details)
+        if handler is None:
+            return handler
+
+        method = handler_call_details.method
+
+        # Wrap whichever call-type function is present on the handler.
+        # We use a helper to avoid duplicating the wrapping logic four times.
+        return self._wrap(handler, method)
+
+    def _wrap(self, handler, method):
+        """Return a new RpcMethodHandler with all non-None callables wrapped."""
+
+        def make_wrapper(fn, is_stream_req, is_stream_resp):
+            if fn is None:
+                return None
+
+            if not is_stream_req and not is_stream_resp:
+                # ── Unary ─────────────────────────────────────────────────────
+                def unary_wrapper(request, context):
+                    return self._call(fn, method, request, context)
+                return unary_wrapper
+
+            elif not is_stream_req and is_stream_resp:
+                # ── Server streaming ──────────────────────────────────────────
+                def server_stream_wrapper(request, context):
+                    return self._stream_call(fn, method, request, context)
+                return server_stream_wrapper
+
+            elif is_stream_req and not is_stream_resp:
+                # ── Client streaming ──────────────────────────────────────────
+                def client_stream_wrapper(request_iterator, context):
+                    return self._call(fn, method, request_iterator, context)
+                return client_stream_wrapper
+
+            else:
+                # ── Bidirectional ─────────────────────────────────────────────
+                def bidi_wrapper(request_iterator, context):
+                    return self._stream_call(fn, method, request_iterator, context)
+                return bidi_wrapper
+
+        return grpc.RpcMethodHandler(
+            request_streaming=handler.request_streaming,
+            response_streaming=handler.response_streaming,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+            unary_unary=make_wrapper(handler.unary_unary, False, False),
+            unary_stream=make_wrapper(handler.unary_stream, False, True),
+            stream_unary=make_wrapper(handler.stream_unary, True, False),
+            stream_stream=make_wrapper(handler.stream_stream, True, True),
+        )
+
+    def _call(self, fn, method, request, context):
+        """Wrap a unary or client-streaming call."""
+        start = time.monotonic()
+        req_id = extract_incoming(context).get("x-request-id", "-")[:8]
+        try:
+            result = fn(request, context)
+            elapsed = (time.monotonic() - start) * 1000
+            print(f"[interceptor] unary  {method:<50} OK      {elapsed:.1f}ms  req={req_id}")
+            return result
+        except Exception as exc:
+            elapsed = (time.monotonic() - start) * 1000
+            print(f"[interceptor] unary  {method:<50} ERROR   {elapsed:.1f}ms  req={req_id}  {exc}")
+            raise
+
+    def _stream_call(self, fn, method, request, context):
+        """Wrap a server-streaming or bidi call (fn is a generator)."""
+        start = time.monotonic()
+        req_id = extract_incoming(context).get("x-request-id", "-")[:8]
+        print(f"[interceptor] stream open  {method:<50} req={req_id}")
+        try:
+            yield from fn(request, context)
+            elapsed = (time.monotonic() - start) * 1000
+            print(f"[interceptor] stream close {method:<50} OK  {elapsed:.0f}ms  req={req_id}")
+        except Exception as exc:
+            elapsed = (time.monotonic() - start) * 1000
+            print(f"[interceptor] stream close {method:<50} ERROR  {elapsed:.0f}ms  {exc}")
+            raise
