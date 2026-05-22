@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'gen'))
 import grpc
 from chat import chat_pb2, chat_pb2_grpc
 from bot  import bot_pb2,  bot_pb2_grpc
+from config import CHANNEL_OPTIONS
 
 
 def demo_chat_service():
@@ -24,7 +25,7 @@ def demo_chat_service():
 
     # grpc.insecure_channel() is the Python equivalent of grpc.NewClient() in Go.
     # It returns a channel object that must be closed (or used as a context manager).
-    with grpc.insecure_channel("localhost:50051") as channel:
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
         stub = chat_pb2_grpc.ChatServiceStub(channel)
 
         # ── CreateRoom (unary) ────────────────────────────────────────────────
@@ -70,7 +71,7 @@ def demo_bot_service():
     """Calls the Python BotService as a gRPC client."""
     print("\n── Python → Python Bot Server ───────────────────────────")
 
-    with grpc.insecure_channel("localhost:50052") as channel:
+    with grpc.insecure_channel("localhost:50052", options=CHANNEL_OPTIONS) as channel:
         stub = bot_pb2_grpc.BotServiceStub(channel)
 
         # ── GetBotStats (unary) ───────────────────────────────────────────────
@@ -93,7 +94,7 @@ def demo_server_stream(room_id: str):
     each iteration until a message arrives or the timeout expires.
     """
     print("\n── Python → Go: WatchRoom (server streaming) ────────────")
-    with grpc.insecure_channel("localhost:50051") as channel:
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
         stub = chat_pb2_grpc.ChatServiceStub(channel)
 
         # timeout= applies to the whole stream lifetime, not per message.
@@ -149,7 +150,7 @@ def demo_client_stream():
     The stub accepts a generator, so we never hold the whole file in memory.
     """
     print("\n── Python → Go: UploadFile (client streaming) ──────────")
-    with grpc.insecure_channel("localhost:50051") as channel:
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
         stub = chat_pb2_grpc.ChatServiceStub(channel)
 
         fake_file = b"Hello, this is a fake file payload for the upload demo!"
@@ -189,7 +190,7 @@ def demo_bidi_stream(room_id: str):
     import threading
     from google.protobuf import timestamp_pb2
 
-    with grpc.insecure_channel("localhost:50051") as channel:
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
         stub = chat_pb2_grpc.ChatServiceStub(channel)
 
         outgoing = [

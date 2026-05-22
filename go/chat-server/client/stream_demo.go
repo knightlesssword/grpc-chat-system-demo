@@ -11,12 +11,15 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	pb "learngrpc/chat/gen/chat"
+	pb     "learngrpc/chat/gen/chat"
+	"learngrpc/chat/chat-server/config"
 )
 
 // NewChatClient creates a Go gRPC client for the ChatService.
+// Uses shared config options (keepalive, message size limits).
 func NewChatClient(addr string) (pb.ChatServiceClient, *grpc.ClientConn) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	opts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		panic(fmt.Sprintf("failed to dial chat server: %v", err))
 	}

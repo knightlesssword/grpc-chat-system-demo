@@ -16,9 +16,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
 
-	botpb  "learngrpc/chat/gen/bot"
-	chatpb "learngrpc/chat/gen/chat"
+	botpb   "learngrpc/chat/gen/bot"
+	chatpb  "learngrpc/chat/gen/chat"
 	"learngrpc/chat/chat-server/client"
+	"learngrpc/chat/chat-server/config"
 	"learngrpc/chat/chat-server/server"
 )
 
@@ -29,11 +30,10 @@ const (
 
 func main() {
 	// ── 1. Connect to the Python bot service (Go as gRPC client) ─────────────
-	// We attempt to connect but don't fail if the bot isn't running yet.
-	// The ChatServer handles a nil botClient gracefully.
-	botConn, err := grpc.NewClient(botAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	// ClientOptions() bundles keepalive + message-size limits.
+	// insecure.NewCredentials() is appended here; Phase 9 replaces it with TLS.
+	botOpts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	botConn, err := grpc.NewClient(botAddr, botOpts...)
 	var botClient botpb.BotServiceClient
 	if err != nil {
 		log.Printf("warning: could not create bot client: %v — moderation disabled", err)
@@ -47,9 +47,9 @@ func main() {
 	}
 
 	// ── 2. Create the gRPC server ─────────────────────────────────────────────
-	// grpc.NewServer() creates the server. Options (interceptors, TLS, etc.)
-	// are added here as variadic ServerOption values — Phase 6 adds interceptors.
-	grpcServer := grpc.NewServer()
+	// ServerOptions() provides keepalive + message-size limits.
+	// Phase 6 will append interceptor options here.
+	grpcServer := grpc.NewServer(config.ServerOptions()...)
 
 	// Register our ChatService implementation.
 	chatServer := server.New(botClient)

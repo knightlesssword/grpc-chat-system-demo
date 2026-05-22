@@ -14,7 +14,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
-	botpb "learngrpc/chat/gen/bot"
+	botpb  "learngrpc/chat/gen/bot"
+	"learngrpc/chat/chat-server/config"
 )
 
 // NewBotClient dials the Python bot service and returns a usable client stub.
@@ -24,9 +25,8 @@ func NewBotClient(addr string) (botpb.BotServiceClient, *grpc.ClientConn) {
 	// connection is established lazily on the first RPC call.
 	//
 	// credentials/insecure is used here (no TLS). Phase 9 adds TLS.
-	conn, err := grpc.NewClient(addr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	opts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		log.Fatalf("failed to create bot client: %v", err)
 	}

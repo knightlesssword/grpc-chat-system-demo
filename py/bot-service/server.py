@@ -24,6 +24,7 @@ from google.protobuf import timestamp_pb2
 
 from bot import bot_pb2, bot_pb2_grpc
 from chat import chat_pb2
+from config import SERVER_OPTIONS, CHANNEL_OPTIONS
 
 # ── In-memory counters ────────────────────────────────────────────────────────
 
@@ -151,7 +152,11 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
 def serve():
     # ThreadPoolExecutor: Python's gRPC server runs each RPC in a thread from
     # this pool. max_workers controls max concurrency.
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    # options= applies the HTTP/2 keepalive and message-size settings.
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=10),
+        options=SERVER_OPTIONS,
+    )
 
     bot_pb2_grpc.add_BotServiceServicer_to_server(BotServicer(), server)
 
@@ -175,7 +180,7 @@ def _demo_call_go_server():
     """
     try:
         # with-block ensures the channel is closed when done.
-        with grpc.insecure_channel("localhost:50051") as channel:
+        with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
             from chat import chat_pb2_grpc
             stub = chat_pb2_grpc.ChatServiceStub(channel)
 
