@@ -1,34 +1,40 @@
-// interceptor/logging.go — unary and stream server interceptors.
+// interceptor/logging.go — structured logging interceptors using log/slog.
 //
-// ── What is a gRPC interceptor? ───────────────────────────────────────────────
+// ── Why structured logging? ───────────────────────────────────────────────────
 //
-// An interceptor is middleware for gRPC handlers. It wraps every RPC call
-// so you can run logic before and/or after the handler executes — without
-// touching the handler code itself.
+// fmt.Printf produces free-form text. log/slog produces machine-parseable
+// key=value pairs (text handler) or JSON (JSON handler).
 //
-// There are two shapes:
+// Structured logs are:
+//   - Queryable: "show me all calls where method=SendMessage AND status=NOT_FOUND"
+//   - Consistent: every log line has the same fields in the same positions
+//   - Aggregatable: latency dashboards, error-rate charts, per-method breakdowns
 //
-//   UnaryServerInterceptor  — wraps each unary RPC (one call → one response).
-//     Signature: func(ctx, req, info, handler) (resp, error)
-//     Call handler(ctx, req) to invoke the actual handler.
-//     Anything before that call runs pre-handler; anything after runs post-handler.
+// log/slog (stdlib since Go 1.21) writes to any io.Writer via a Handler:
+//   slog.NewTextHandler(os.Stderr, opts) → key=value
+//   slog.NewJSONHandler(os.Stderr, opts) → {"time":...,"level":...,"msg":...}
 //
-//   StreamServerInterceptor — wraps each streaming RPC (any of the 3 types).
-//     Signature: func(srv, stream, info, handler) error
-//     Call handler(srv, stream) to invoke the actual handler.
-//     The handler blocks for the lifetime of the stream.
+// ── Correlation IDs ───────────────────────────────────────────────────────────
 //
-// Interceptors are chained with:
-//   grpc.ChainUnaryInterceptor(i1, i2, i3)   — i1 outermost, i3 innermost
-//   grpc.ChainStreamInterceptor(i1, i2, i3)
+// A correlation ID (request ID) is a random string generated once per request
+// by the originating client. It is forwarded in metadata on every downstream
+// call so you can stitch together logs across multiple services.
 //
-// Chain order matters: i1 runs first on the way in, last on the way out.
-// This is the same as HTTP middleware chains (think Chi, Gin, Express).
+// Flow:
+//   1. Client interceptor: if no x-request-id in ctx, generate a UUID and add it.
+//   2. Client sends it as metadata on the outgoing call.
+//   3. Server interceptor: reads x-request-id from incoming metadata.
+//   4. Server logs every line with request_id=<id>.
+//   5. Server propagates the same ID on any outgoing calls it makes.
+//
+// In production you'd also propagate via OpenTelemetry trace context (W3C
+// traceparent header) which carries both a trace ID and span ID.
 package interceptor
 
 import (
 	"context"
-	"fmt"
+	"log/slog"
+	"os"
 	"time"
 
 	"google.golang.org/grpc"
@@ -37,8 +43,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// UnaryLogger returns a UnaryServerInterceptor that logs every unary RPC:
-// method name, status code, duration, and the request-id from metadata if present.
+// logger is the package-level structured logger.
+// JSON handler makes logs machine-parseable by log aggregation tools.
+var logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+	Level: slog.LevelDebug,
+}))
+
+// UnaryLogger returns a UnaryServerInterceptor that emits a structured log
+// line for every unary RPC with: method, status, duration_ms, request_id.
 func UnaryLogger() grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -47,11 +59,8 @@ func UnaryLogger() grpc.UnaryServerInterceptor {
 		handler grpc.UnaryHandler,
 	) (any, error) {
 		start := time.Now()
-
-		// Read x-request-id from incoming metadata for correlation.
 		reqID := requestID(ctx)
 
-		// Call the actual handler.
 		resp, err := handler(ctx, req)
 
 		code := codes.OK
@@ -59,15 +68,20 @@ func UnaryLogger() grpc.UnaryServerInterceptor {
 			code = status.Code(err)
 		}
 
-		fmt.Printf("[interceptor] unary  %-45s %s  %v  req=%s\n",
-			info.FullMethod, code, time.Since(start).Round(time.Microsecond), reqID)
+		// slog.With() attaches key-value pairs to every log record.
+		// These become JSON fields — greppable, filterable, dashboardable.
+		logger.LogAttrs(ctx, logLevel(code), "unary rpc",
+			slog.String("method", info.FullMethod),
+			slog.String("status", code.String()),
+			slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
+			slog.String("request_id", reqID),
+		)
 
 		return resp, err
 	}
 }
 
-// StreamLogger returns a StreamServerInterceptor that logs stream open/close
-// and the final error (if any) for every streaming RPC.
+// StreamLogger returns a StreamServerInterceptor that logs stream open/close.
 func StreamLogger() grpc.StreamServerInterceptor {
 	return func(
 		srv any,
@@ -78,14 +92,13 @@ func StreamLogger() grpc.StreamServerInterceptor {
 		start := time.Now()
 		reqID := requestID(ss.Context())
 
-		// Info fields tell you which streaming shape this is:
-		//   IsClientStream — client sends multiple messages
-		//   IsServerStream — server sends multiple messages
-		// Bidi streaming has both true.
-		fmt.Printf("[interceptor] stream  open   %-38s client=%v server=%v req=%s\n",
-			info.FullMethod, info.IsClientStream, info.IsServerStream, reqID)
+		logger.LogAttrs(ss.Context(), slog.LevelDebug, "stream opened",
+			slog.String("method", info.FullMethod),
+			slog.Bool("client_stream", info.IsClientStream),
+			slog.Bool("server_stream", info.IsServerStream),
+			slog.String("request_id", reqID),
+		)
 
-		// handler blocks for the lifetime of the stream.
 		err := handler(srv, ss)
 
 		code := codes.OK
@@ -93,21 +106,41 @@ func StreamLogger() grpc.StreamServerInterceptor {
 			code = status.Code(err)
 		}
 
-		fmt.Printf("[interceptor] stream  close  %-38s %s  %v  req=%s\n",
-			info.FullMethod, code, time.Since(start).Round(time.Millisecond), reqID)
+		logger.LogAttrs(ss.Context(), logLevel(code), "stream closed",
+			slog.String("method", info.FullMethod),
+			slog.String("status", code.String()),
+			slog.Float64("duration_ms", float64(time.Since(start).Milliseconds())),
+			slog.String("request_id", reqID),
+		)
 
 		return err
 	}
 }
 
-// requestID extracts x-request-id from incoming metadata, or returns "-".
+// logLevel maps gRPC codes to slog levels so errors stand out in log viewers.
+func logLevel(code codes.Code) slog.Level {
+	switch code {
+	case codes.OK:
+		return slog.LevelInfo
+	case codes.NotFound, codes.AlreadyExists, codes.InvalidArgument,
+		codes.FailedPrecondition, codes.Unauthenticated, codes.PermissionDenied:
+		return slog.LevelWarn
+	default:
+		return slog.LevelError
+	}
+}
+
+// requestID extracts x-request-id from incoming metadata, returns "-" if absent.
 func requestID(ctx context.Context) string {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return "-"
 	}
 	if vals := md.Get("x-request-id"); len(vals) > 0 {
-		return vals[0][:8] // first 8 chars is enough to correlate
+		if len(vals[0]) >= 8 {
+			return vals[0][:8]
+		}
+		return vals[0]
 	}
 	return "-"
 }

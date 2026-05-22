@@ -30,6 +30,7 @@ from config import SERVER_OPTIONS, CHANNEL_OPTIONS
 from auth import JWT_SECRET, issue_token, server_credentials, client_channel_credentials
 from interceptor import LoggingInterceptor, AuthInterceptor
 from metadata import extract_incoming, set_trailer
+from observability import log, metrics, init_tracer
 
 # ── In-memory counters ────────────────────────────────────────────────────────
 
@@ -199,6 +200,9 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
 # ── Server startup ────────────────────────────────────────────────────────────
 
 def serve():
+    # ── Initialise OTel tracer ──────────────────────────────────────────────────
+    _tracer, _shutdown_tracer = init_tracer("bot-service")
+
     # ── Build server with interceptor chain ────────────────────────────────────
     # Order: AuthInterceptor (outermost) → LoggingInterceptor → handler
     # Auth runs first so unauthenticated calls are rejected before logging.
@@ -232,9 +236,11 @@ def serve():
     # server.stop(grace=N) stops accepting new RPCs and waits up to N seconds
     # for in-flight RPCs to complete before closing connections.
     def _shutdown(signum, frame):
-        print(f"\n→ Bot service: shutdown signal ({signum}) — draining...")
+        log.info("shutdown signal received", extra={"signal": signum})
+        metrics.print()          # dump call stats before exit
+        _shutdown_tracer()       # flush OTel spans
         health_servicer.set("bot.BotService", health_pb2.HealthCheckResponse.NOT_SERVING)
-        server.stop(grace=10)   # 10-second drain window
+        server.stop(grace=10)
 
     signal.signal(signal.SIGINT,  _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)

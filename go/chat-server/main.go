@@ -34,6 +34,11 @@ const (
 )
 
 func main() {
+	// ── 0. Initialise OpenTelemetry tracer ────────────────────────────────────
+	// Returns a shutdown function that flushes buffered spans on exit.
+	shutdownTracer := interceptor.InitTracer("chat-server")
+	defer shutdownTracer(context.Background())
+
 	// ── 1. Connect to the Python bot service (Go as gRPC client) ─────────────
 	// Try mTLS; fall back to insecure when certs are not present.
 	botCreds, tlsErr := config.ClientMTLSCredentials()
@@ -52,10 +57,13 @@ func main() {
 		log.Fatalf("issue JWT: %v", tokenErr)
 	}
 
-	botOpts := config.ClientOptions(
+	botOpts := config.ClientOptions(append(
+		interceptor.OTelClientOptions(),
 		botTransport,
 		grpc.WithPerRPCCredentials(auth.BearerCredentials{Token: token}),
-	)
+		grpc.WithChainUnaryInterceptor(interceptor.CorrelationUnary()),
+		grpc.WithChainStreamInterceptor(interceptor.CorrelationStream()),
+	)...)
 	botConn, err := grpc.NewClient(botAddr, botOpts...)
 	var botClient botpb.BotServiceClient
 	if err != nil {
@@ -80,20 +88,26 @@ func main() {
 	}
 
 	// Interceptor chain (left = outermost = runs first):
-	//   AuthUnary  — rejects unauthenticated calls before anything else runs
-	//   UnaryLogger — logs every call (including rejected ones)
+	//   Auth    — rejects unauthenticated calls
+	//   Metrics — records call counts + latency
+	//   Logger  — emits structured JSON log line
+	// OTel stats handler is added separately (it uses a lower-level hook).
 	srvOpts := append(
 		config.ServerOptions(),
 		tlsOpt,
 		grpc.ChainUnaryInterceptor(
 			interceptor.AuthUnary(),
+			interceptor.MetricsUnary(),
 			interceptor.UnaryLogger(),
 		),
 		grpc.ChainStreamInterceptor(
 			interceptor.AuthStream(),
+			interceptor.MetricsStream(),
 			interceptor.StreamLogger(),
 		),
 	)
+	// OTel stats handler: instruments every RPC at transport level.
+	srvOpts = append(srvOpts, interceptor.OTelServerOptions()...)
 
 	grpcServer := grpc.NewServer(srvOpts...)
 
@@ -139,6 +153,7 @@ func main() {
 	// Block until signal arrives.
 	<-ctx.Done()
 	fmt.Println("\n→ Shutdown signal received — draining in-flight RPCs...")
+	interceptor.Metrics.Print() // dump call stats before shutdown
 
 	// Mark service as NOT_SERVING so load balancers stop routing new traffic
 	// before we actually stop.

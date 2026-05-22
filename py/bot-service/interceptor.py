@@ -33,6 +33,7 @@ import time
 import grpc
 import jwt as pyjwt
 from metadata import extract_incoming
+from observability import log, metrics
 
 
 # ── Auth interceptor ──────────────────────────────────────────────────────────
@@ -160,29 +161,49 @@ class LoggingInterceptor(grpc.ServerInterceptor):
         )
 
     def _call(self, fn, method, request, context):
-        """Wrap a unary or client-streaming call."""
+        """Wrap a unary or client-streaming call with structured logging + metrics."""
         start = time.monotonic()
-        req_id = extract_incoming(context).get("x-request-id", "-")[:8]
+        req_id = extract_incoming(context).get("x-request-id", "-")
+        req_id_short = req_id[:8] if len(req_id) >= 8 else req_id
         try:
             result = fn(request, context)
             elapsed = (time.monotonic() - start) * 1000
-            print(f"[interceptor] unary  {method:<50} OK      {elapsed:.1f}ms  req={req_id}")
+            # Emit a structured JSON log line via log/slog-equivalent.
+            log.info("unary rpc", extra={
+                "method": method, "status": "OK",
+                "duration_ms": round(elapsed, 2), "request_id": req_id_short,
+            })
+            metrics.record(method, elapsed, ok=True)
             return result
         except Exception as exc:
             elapsed = (time.monotonic() - start) * 1000
-            print(f"[interceptor] unary  {method:<50} ERROR   {elapsed:.1f}ms  req={req_id}  {exc}")
+            log.warning("unary rpc", extra={
+                "method": method, "status": "ERROR",
+                "duration_ms": round(elapsed, 2), "request_id": req_id_short,
+                "error": str(exc),
+            })
+            metrics.record(method, elapsed, ok=False)
             raise
 
     def _stream_call(self, fn, method, request, context):
-        """Wrap a server-streaming or bidi call (fn is a generator)."""
+        """Wrap a server-streaming or bidi call with structured logging + metrics."""
         start = time.monotonic()
         req_id = extract_incoming(context).get("x-request-id", "-")[:8]
-        print(f"[interceptor] stream open  {method:<50} req={req_id}")
+        log.debug("stream opened", extra={"method": method, "request_id": req_id})
         try:
             yield from fn(request, context)
             elapsed = (time.monotonic() - start) * 1000
-            print(f"[interceptor] stream close {method:<50} OK  {elapsed:.0f}ms  req={req_id}")
+            log.info("stream closed", extra={
+                "method": method, "status": "OK",
+                "duration_ms": round(elapsed, 0), "request_id": req_id,
+            })
+            metrics.record(method, elapsed, ok=True)
         except Exception as exc:
             elapsed = (time.monotonic() - start) * 1000
-            print(f"[interceptor] stream close {method:<50} ERROR  {elapsed:.0f}ms  {exc}")
+            log.error("stream closed", extra={
+                "method": method, "status": "ERROR",
+                "duration_ms": round(elapsed, 0), "request_id": req_id,
+                "error": str(exc),
+            })
+            metrics.record(method, elapsed, ok=False)
             raise
