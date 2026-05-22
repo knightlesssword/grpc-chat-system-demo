@@ -168,4 +168,9 @@ func runDemos() {
 
 	// Demo 7: error handling — status codes + rich details (Phase 7).
 	client.DemoErrorHandling(chatClient)
+
+	// Demo 8: flow control and backpressure (Phase 8).
+	client.DemoLargeUpload(chatClient)
+	client.DemoSlowConsumer(chatClient, room.Id)
+	client.DemoStreamCancellation(chatClient, room.Id)
 }

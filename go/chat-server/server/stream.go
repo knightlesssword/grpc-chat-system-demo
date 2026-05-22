@@ -15,6 +15,7 @@ package server
 import (
 	"fmt"
 	"io"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -106,13 +107,26 @@ func (s *ChatServer) UploadFile(stream pb.ChatService_UploadFileServer) error {
 		fileID         string
 		totalBytes     int64
 		chunksReceived int32
+		start          = time.Now()
 	)
 
 	for {
+		// stream.Recv() blocks until:
+		//   a) the next chunk arrives from the client
+		//   b) the client calls CloseSend() → returns io.EOF
+		//   c) the context is cancelled / deadline exceeded → returns error
+		//   d) the HTTP/2 connection drops → returns error
+		//
+		// There is no explicit flow-control call here — HTTP/2 handles it.
+		// If the server stops calling Recv(), the client's Send() will
+		// eventually block when the server's receive window is full.
 		chunk, err := stream.Recv()
 		if err == io.EOF {
-			// Client finished sending. Send the single response.
-			s.log("UploadFile", "file=%s done: %d chunks, %d bytes", fileID, chunksReceived, totalBytes)
+			elapsed := time.Since(start)
+			throughput := float64(totalBytes) / elapsed.Seconds() / 1024
+			s.log("UploadFile", "file=%s done: chunks=%d bytes=%d elapsed=%v throughput=%.1f KB/s",
+				fileID, chunksReceived, totalBytes, elapsed.Round(time.Millisecond), throughput)
+
 			return stream.SendAndClose(&pb.UploadResult{
 				FileId:         fileID,
 				TotalBytes:     totalBytes,
@@ -123,7 +137,6 @@ func (s *ChatServer) UploadFile(stream pb.ChatService_UploadFileServer) error {
 			return status.Errorf(codes.Internal, "recv error: %v", err)
 		}
 
-		// First chunk establishes the file ID.
 		if fileID == "" {
 			fileID = chunk.FileId
 		}
@@ -131,10 +144,10 @@ func (s *ChatServer) UploadFile(stream pb.ChatService_UploadFileServer) error {
 		totalBytes += int64(len(chunk.Data))
 		chunksReceived++
 
-		s.log("UploadFile", "file=%s seq=%d size=%d is_last=%v",
-			chunk.FileId, chunk.Seq, len(chunk.Data), chunk.IsLast)
-
-		// In a real service you'd write chunk.Data to disk/object-store here.
+		// Log every 10th chunk to show progress without flooding the console.
+		if chunksReceived%10 == 0 || chunk.IsLast {
+			s.log("UploadFile", "file=%s chunk=%d bytes_so_far=%d", fileID, chunksReceived, totalBytes)
+		}
 	}
 }
 

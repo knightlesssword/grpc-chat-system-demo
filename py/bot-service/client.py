@@ -13,6 +13,7 @@ import os
 # gen/ must be on sys.path — see server.py comment for explanation.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'gen'))
 
+import time
 import uuid
 import grpc
 from chat import chat_pb2, chat_pb2_grpc
@@ -223,6 +224,59 @@ def _now_ts():
     return ts
 
 
+def demo_flow_control(room_id: str):
+    """
+    Demonstrates flow control from the Python client side.
+
+    Two patterns:
+      1. Slow consumer on WatchRoom — reads with a sleep, observing that the
+         server's hub drops messages once the subscriber buffer fills.
+      2. Early break — client stops iterating a server stream mid-way; gRPC
+         sends RST_STREAM to the server which triggers context.is_active()=False.
+
+    ── How Python gRPC handles backpressure ─────────────────────────────────
+    Python gRPC runs the receive loop in a background C thread. The iterator
+    you loop over in Python buffers received messages internally. When that
+    internal buffer is full (because Python is sleeping), the C layer stops
+    issuing WINDOW_UPDATE frames and the server's send blocks at the HTTP/2
+    layer. So the backpressure chain is:
+
+      slow Python for-loop
+        → internal recv buffer full
+          → no WINDOW_UPDATE sent
+            → server Send() blocks (HTTP/2 window exhausted)
+              → server generator pauses at yield
+    """
+    print("\n── Python flow control demo ──────────────────────────────")
+    with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
+        stub = chat_pb2_grpc.ChatServiceStub(channel)
+
+        # Pattern 1: slow consumer — sleep 100ms per message.
+        print("  Pattern 1: slow consumer (100ms per message, max 5)")
+        stream = stub.WatchRoom(
+            chat_pb2.WatchRoomRequest(room_id=room_id, viewer_id="py-slow"),
+            timeout=10,
+        )
+        count = 0
+        try:
+            for msg in stream:
+                count += 1
+                print(f"    received msg #{count} id={msg.id}")
+                time.sleep(0.1)   # slow processing
+                if count >= 5:
+                    # Pattern 2: break early — sends RST_STREAM to server.
+                    # Server's stream.Context().Done() fires; WatchRoom exits.
+                    print("  Pattern 2: breaking early (RST_STREAM sent to server)")
+                    stream.cancel()
+                    break
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.CANCELLED:
+                pass   # expected after stream.cancel()
+            else:
+                print(f"  stream error: {e.code().name}")
+        print(f"  slow consumer received {count} messages before early exit")
+
+
 def demo_error_handling():
     """
     Demonstrates structured gRPC error inspection in Python.
@@ -344,3 +398,4 @@ if __name__ == "__main__":
         demo_client_stream()
         demo_server_stream(room_id)
         demo_bidi_stream(room_id)
+        demo_flow_control(room_id)

@@ -147,19 +147,29 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
         """
         Server streaming RPC — yields a live feed of bot events.
 
-        'stream' in the proto means the server returns a generator/iterator
-        in Python instead of a single return value.
-        The client reads until this generator is exhausted or it cancels.
+        ── Flow control in Python server streaming ───────────────────────────
+        When the server yields a message, gRPC serialises it and writes it
+        into the HTTP/2 send buffer. If the client is reading slowly, the
+        buffer fills up and the yield call blocks — this is backpressure
+        propagating from the client up through HTTP/2 to the server generator.
+
+        Checking context.is_active() before each yield lets the server exit
+        cleanly when the client cancels rather than continuing to generate
+        events that will never be delivered.
+
+        ── Message ordering ──────────────────────────────────────────────────
+        Within this single stream, events are guaranteed to arrive at the
+        client in the order they were yielded here. There is no reordering.
         """
-        room_filter = request.room_id  # empty = all rooms
+        room_filter = request.room_id
         print(f"[BotService] StreamBotEvents subscriber connected room_filter={room_filter!r}")
 
-        # Simulate a stream of events. In a real service this would block on a
-        # queue. Here we emit 5 synthetic events then close.
-        for i in range(5):
-            # context.is_active() returns False if the client cancelled.
+        for i in range(10):
+            # Always check is_active() before producing the next item.
+            # If the client cancelled (RST_STREAM), we stop immediately instead
+            # of computing and serialising a message that will be discarded.
             if not context.is_active():
-                print("[BotService] StreamBotEvents: client cancelled")
+                print("[BotService] StreamBotEvents: client cancelled — stopping generator")
                 return
 
             ts = timestamp_pb2.Timestamp()
@@ -172,8 +182,15 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
                 occurred_at=ts,
             )
             print(f"[BotService] StreamBotEvents: yielding event #{i+1}")
+
+            # yield hands the message to gRPC's send machinery.
+            # If the client's HTTP/2 receive window is full, this yield will
+            # block until the client reads and sends a WINDOW_UPDATE frame.
             yield event
-            time.sleep(0.5)  # simulate events arriving over time
+
+            # Controlled rate: 200ms between events.
+            # In a real service you'd block on a queue.get() instead of sleep.
+            time.sleep(0.2)
 
         print("[BotService] StreamBotEvents: stream complete")
 

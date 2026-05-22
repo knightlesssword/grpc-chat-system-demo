@@ -10,6 +10,7 @@
 package server
 
 import (
+	"fmt"
 	"sync"
 
 	pb "learngrpc/chat/gen/chat"
@@ -69,11 +70,18 @@ func (h *hub) publish(roomID string, msg *pb.Message) {
 	list := h.subs[roomID]
 	h.mu.RUnlock()
 
+	dropped := 0
 	for _, sub := range list {
 		select {
 		case sub.ch <- msg:
 		default:
-			// Subscriber is too slow — drop rather than block.
+			// Subscriber's buffer is full — it is consuming slower than messages
+			// arrive. We drop rather than block all other subscribers.
+			// This is the backpressure isolation boundary in our hub design.
+			dropped++
 		}
+	}
+	if dropped > 0 {
+		fmt.Printf("[hub] room=%s: dropped msg for %d slow subscriber(s)\n", roomID, dropped)
 	}
 }
