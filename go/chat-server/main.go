@@ -21,6 +21,7 @@ import (
 
 	botpb   "learngrpc/chat/gen/bot"
 	chatpb  "learngrpc/chat/gen/chat"
+	"learngrpc/chat/chat-server/auth"
 	"learngrpc/chat/chat-server/client"
 	"learngrpc/chat/chat-server/config"
 	"learngrpc/chat/chat-server/interceptor"
@@ -34,7 +35,27 @@ const (
 
 func main() {
 	// ── 1. Connect to the Python bot service (Go as gRPC client) ─────────────
-	botOpts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Try mTLS; fall back to insecure when certs are not present.
+	botCreds, tlsErr := config.ClientMTLSCredentials()
+	var botTransport grpc.DialOption
+	if tlsErr != nil {
+		log.Printf("mTLS creds unavailable (%v) — using insecure for bot client", tlsErr)
+		botTransport = grpc.WithTransportCredentials(insecure.NewCredentials())
+	} else {
+		log.Println("→ Bot client using mTLS")
+		botTransport = grpc.WithTransportCredentials(botCreds)
+	}
+
+	// Issue a JWT so the Go client can authenticate to the Python bot service.
+	token, tokenErr := auth.IssueToken("go-chat-server", []string{"service"}, 24*time.Hour)
+	if tokenErr != nil {
+		log.Fatalf("issue JWT: %v", tokenErr)
+	}
+
+	botOpts := config.ClientOptions(
+		botTransport,
+		grpc.WithPerRPCCredentials(auth.BearerCredentials{Token: token}),
+	)
 	botConn, err := grpc.NewClient(botAddr, botOpts...)
 	var botClient botpb.BotServiceClient
 	if err != nil {
@@ -46,20 +67,30 @@ func main() {
 		client.DemoGetBotStats(botClient)
 	}
 
-	// ── 2. Build server options: base config + interceptor chain ──────────────
-	//
-	// Interceptors are added as ServerOptions alongside keepalive and size limits.
-	// ChainUnaryInterceptor / ChainStreamInterceptor accept multiple interceptors
-	// and compose them left-to-right: first listed = outermost = runs first.
-	//
-	// Chain order here: UnaryLogger wraps every unary call.
-	// Phase 9 will prepend an auth interceptor so auth runs before logging.
+	// ── 2. Build server options: TLS + interceptor chain ─────────────────────
+	// Try mTLS; fall back to insecure so demos work without certs.
+	srvCreds, srvTLSErr := config.ServerMTLSCredentials()
+	var tlsOpt grpc.ServerOption
+	if srvTLSErr != nil {
+		log.Printf("server mTLS unavailable (%v) — running insecure", srvTLSErr)
+		tlsOpt = grpc.Creds(insecure.NewCredentials())
+	} else {
+		log.Println("→ Chat server using mTLS")
+		tlsOpt = grpc.Creds(srvCreds)
+	}
+
+	// Interceptor chain (left = outermost = runs first):
+	//   AuthUnary  — rejects unauthenticated calls before anything else runs
+	//   UnaryLogger — logs every call (including rejected ones)
 	srvOpts := append(
 		config.ServerOptions(),
+		tlsOpt,
 		grpc.ChainUnaryInterceptor(
+			interceptor.AuthUnary(),
 			interceptor.UnaryLogger(),
 		),
 		grpc.ChainStreamInterceptor(
+			interceptor.AuthStream(),
 			interceptor.StreamLogger(),
 		),
 	)
@@ -135,8 +166,15 @@ func main() {
 func runDemos() {
 	time.Sleep(500 * time.Millisecond)
 
-	chatClient, conn := client.NewChatClient(chatAddr)
+	// Issue a demo token for the client demos.
+	demoToken, _ := auth.IssueToken("demo-user", []string{"member"}, time.Hour)
+	chatClient, conn := client.NewChatClientWithAuth(chatAddr, demoToken)
 	defer conn.Close()
+
+	// Demo: unauthenticated call → UNAUTHENTICATED.
+	unauthClient, unauthConn := client.NewChatClient(chatAddr) // no token
+	defer unauthConn.Close()
+	client.DemoUnauthenticated(unauthClient)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	room, err := chatClient.CreateRoom(ctx, &chatpb.CreateRoomRequest{

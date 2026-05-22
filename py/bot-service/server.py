@@ -27,7 +27,8 @@ from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from bot import bot_pb2, bot_pb2_grpc
 from chat import chat_pb2
 from config import SERVER_OPTIONS, CHANNEL_OPTIONS
-from interceptor import LoggingInterceptor
+from auth import JWT_SECRET, issue_token, server_credentials, client_channel_credentials
+from interceptor import LoggingInterceptor, AuthInterceptor
 from metadata import extract_incoming, set_trailer
 
 # ── In-memory counters ────────────────────────────────────────────────────────
@@ -199,12 +200,12 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
 
 def serve():
     # ── Build server with interceptor chain ────────────────────────────────────
-    # interceptors= list is applied left-to-right (leftmost = outermost).
-    # Phase 9 will prepend an auth interceptor before LoggingInterceptor.
+    # Order: AuthInterceptor (outermost) → LoggingInterceptor → handler
+    # Auth runs first so unauthenticated calls are rejected before logging.
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=10),
         options=SERVER_OPTIONS,
-        interceptors=[LoggingInterceptor()],
+        interceptors=[AuthInterceptor(JWT_SECRET), LoggingInterceptor()],
     )
 
     # ── Register services ───────────────────────────────────────────────────────
@@ -218,9 +219,13 @@ def serve():
     health_servicer.set("bot.BotService", health_pb2.HealthCheckResponse.SERVING)
 
     addr = "[::]:50052"
-    server.add_insecure_port(addr)
-    server.start()
-    print(f"→ Bot gRPC server listening on {addr}")
+    srv_creds = server_credentials()
+    if srv_creds:
+        server.add_secure_port(addr, srv_creds)
+        print(f"→ Bot gRPC server listening on {addr} (mTLS)")
+    else:
+        server.add_insecure_port(addr)
+        print(f"→ Bot gRPC server listening on {addr} (insecure — certs not found)")
 
     # ── Graceful shutdown on SIGINT / SIGTERM ───────────────────────────────────
     # signal.signal() registers a handler that runs in the main thread.
@@ -250,7 +255,14 @@ def _demo_call_go_server():
     """
     try:
         # with-block ensures the channel is closed when done.
-        with grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS) as channel:
+        # Issue a token so this Python service can authenticate to the Go server.
+        token = issue_token("py-bot-service", ["service"], ttl_seconds=3600)
+        creds = client_channel_credentials(token)
+        if creds:
+            chan = grpc.secure_channel("localhost:50051", creds, options=CHANNEL_OPTIONS)
+        else:
+            chan = grpc.insecure_channel("localhost:50051", options=CHANNEL_OPTIONS)
+        with chan as channel:
             from chat import chat_pb2_grpc
             stub = chat_pb2_grpc.ChatServiceStub(channel)
 

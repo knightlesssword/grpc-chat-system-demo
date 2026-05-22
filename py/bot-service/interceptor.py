@@ -31,7 +31,75 @@ same as Go's ChainUnaryInterceptor). Pass them as:
 
 import time
 import grpc
+import jwt as pyjwt
 from metadata import extract_incoming
+
+
+# ── Auth interceptor ──────────────────────────────────────────────────────────
+
+# Methods that skip JWT validation.
+_UNAUTH_METHODS = {
+    "/grpc.health.v1.Health/Check",
+    "/grpc.health.v1.Health/Watch",
+}
+
+
+class AuthInterceptor(grpc.ServerInterceptor):
+    """
+    Validates JWT Bearer tokens on every RPC except health checks.
+
+    Python does not distinguish unary vs stream interceptors — the same
+    intercept_service method handles all call types.
+    """
+
+    def __init__(self, secret: str):
+        self._secret = secret
+
+    def intercept_service(self, continuation, handler_call_details):
+        method = handler_call_details.method
+        if method in _UNAUTH_METHODS:
+            return continuation(handler_call_details)
+
+        handler = continuation(handler_call_details)
+        if handler is None:
+            return handler
+
+        return self._wrap_with_auth(handler, method)
+
+    def _wrap_with_auth(self, handler, method):
+        """Wrap the handler to validate JWT before calling it."""
+
+        def auth_wrapper(fn):
+            def wrapper(request_or_iterator, context):
+                # Extract Authorization header from incoming metadata.
+                meta = dict(context.invocation_metadata())
+                auth_header = meta.get("authorization", "")
+
+                if not auth_header.startswith("Bearer "):
+                    context.abort(
+                        grpc.StatusCode.UNAUTHENTICATED,
+                        "missing or malformed authorization header",
+                    )
+
+                token = auth_header[len("Bearer "):]
+                try:
+                    pyjwt.decode(token, self._secret, algorithms=["HS256"])
+                except pyjwt.InvalidTokenError as e:
+                    context.abort(grpc.StatusCode.UNAUTHENTICATED, f"invalid token: {e}")
+
+                return fn(request_or_iterator, context)
+            return wrapper
+
+        return grpc.RpcMethodHandler(
+            request_streaming=handler.request_streaming,
+            response_streaming=handler.response_streaming,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+            unary_unary=auth_wrapper(handler.unary_unary)     if handler.unary_unary     else None,
+            unary_stream=auth_wrapper(handler.unary_stream)   if handler.unary_stream   else None,
+            stream_unary=auth_wrapper(handler.stream_unary)   if handler.stream_unary   else None,
+            stream_stream=auth_wrapper(handler.stream_stream) if handler.stream_stream  else None,
+        )
 
 
 class LoggingInterceptor(grpc.ServerInterceptor):

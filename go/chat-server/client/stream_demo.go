@@ -12,18 +12,56 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb     "learngrpc/chat/gen/chat"
+	"learngrpc/chat/chat-server/auth"
 	"learngrpc/chat/chat-server/config"
 )
 
-// NewChatClient creates a Go gRPC client for the ChatService.
-// Uses shared config options (keepalive, message size limits).
+// NewChatClient creates a Go gRPC client with no token (for unauthenticated demos).
 func NewChatClient(addr string) (pb.ChatServiceClient, *grpc.ClientConn) {
-	opts := config.ClientOptions(grpc.WithTransportCredentials(insecure.NewCredentials()))
-	conn, err := grpc.NewClient(addr, opts...)
+	creds, err := config.ClientMTLSCredentials()
+	var transport grpc.DialOption
 	if err != nil {
-		panic(fmt.Sprintf("failed to dial chat server: %v", err))
+		transport = grpc.WithTransportCredentials(insecure.NewCredentials())
+	} else {
+		transport = grpc.WithTransportCredentials(creds)
+	}
+	opts := config.ClientOptions(transport)
+	conn, connErr := grpc.NewClient(addr, opts...)
+	if connErr != nil {
+		panic(fmt.Sprintf("failed to dial chat server: %v", connErr))
 	}
 	return pb.NewChatServiceClient(conn), conn
+}
+
+// NewChatClientWithAuth creates a client that attaches a JWT on every call.
+func NewChatClientWithAuth(addr, token string) (pb.ChatServiceClient, *grpc.ClientConn) {
+	creds, err := config.ClientMTLSCredentials()
+	var transport grpc.DialOption
+	if err != nil {
+		transport = grpc.WithTransportCredentials(insecure.NewCredentials())
+	} else {
+		transport = grpc.WithTransportCredentials(creds)
+	}
+	opts := config.ClientOptions(
+		transport,
+		grpc.WithPerRPCCredentials(auth.BearerCredentials{Token: token}),
+	)
+	conn, connErr := grpc.NewClient(addr, opts...)
+	if connErr != nil {
+		panic(fmt.Sprintf("failed to dial chat server: %v", connErr))
+	}
+	return pb.NewChatServiceClient(conn), conn
+}
+
+// DemoUnauthenticated shows a call without a token → UNAUTHENTICATED.
+func DemoUnauthenticated(client pb.ChatServiceClient) {
+	fmt.Println("\n[GoClient] ── Unauthenticated call demo ─────────────────────")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := client.GetUser(ctx, &pb.GetUserRequest{UserId: "user-1"})
+	if err != nil {
+		fmt.Printf("  GetUser (no token) → %v\n", err)
+	}
 }
 
 // DemoServerStream calls WatchRoom and prints messages as they arrive.
