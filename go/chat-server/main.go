@@ -23,6 +23,7 @@ import (
 	chatpb  "learngrpc/chat/gen/chat"
 	"learngrpc/chat/chat-server/auth"
 	"learngrpc/chat/chat-server/client"
+	"learngrpc/chat/chat-server/codec"
 	"learngrpc/chat/chat-server/config"
 	"learngrpc/chat/chat-server/interceptor"
 	"learngrpc/chat/chat-server/server"
@@ -34,7 +35,11 @@ const (
 )
 
 func main() {
-	// ── 0. Initialise OpenTelemetry tracer ────────────────────────────────────
+	// ── 0a. Register custom logging codec (Phase 13) ─────────────────────────
+	// Comment this out to silence per-message encode/decode logs.
+	codec.Register()
+
+	// ── 0b. Initialise OpenTelemetry tracer ───────────────────────────────────
 	// Returns a shutdown function that flushes buffered spans on exit.
 	shutdownTracer := interceptor.InitTracer("chat-server")
 	defer shutdownTracer(context.Background())
@@ -226,4 +231,14 @@ func runDemos() {
 	client.DemoLargeUpload(chatClient)
 	client.DemoSlowConsumer(chatClient, room.Id)
 	client.DemoStreamCancellation(chatClient, room.Id)
+
+	// Demo 9: compression size comparison (Phase 12).
+	client.DemoCompression(chatAddr)
+
+	// Demo 10: name resolvers — DNS + static (Phase 13).
+	client.DemoResolvers()
+
+	// Demo 11: gRPC patterns — aggregation, anti-patterns, event streaming (Phase 15).
+	server.DemoAntiPattern(chatClient, room.Id)
+	server.DemoEventStreamingOneof(chatClient, room.Id)
 }

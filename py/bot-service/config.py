@@ -50,6 +50,21 @@ SERVER_OPTIONS = [
     ("grpc.http2.bdp_probe", 1),  # enable BDP probing (auto-tune window size)
 ]
 
+# ── Compression ──────────────────────────────────────────────────────────────
+# In Python gRPC, compression is passed as a separate kwarg, not in options=[].
+#
+#   Server: grpc.server(..., compression=grpc.Compression.Gzip)
+#   Channel: grpc.insecure_channel(addr, compression=grpc.Compression.Gzip)
+#   Per-call: stub.Method(req, compression=grpc.Compression.Gzip)
+#
+# grpc.Compression.NoCompression  — no compression (default)
+# grpc.Compression.Deflate        — deflate
+# grpc.Compression.Gzip           — gzip (most common)
+#
+# Same as Go: gzip is good for large payloads (>1KB), overhead for small ones.
+# The grpc.Compression enum is imported from the grpc package directly.
+DEFAULT_COMPRESSION = None   # set to grpc.Compression.Gzip to enable globally
+
 # ── Channel (client) options ──────────────────────────────────────────────────
 
 CHANNEL_OPTIONS = [

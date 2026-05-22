@@ -91,16 +91,22 @@ class AuthInterceptor(grpc.ServerInterceptor):
                 return fn(request_or_iterator, context)
             return wrapper
 
-        return grpc.RpcMethodHandler(
-            request_streaming=handler.request_streaming,
-            response_streaming=handler.response_streaming,
-            request_deserializer=handler.request_deserializer,
-            response_serializer=handler.response_serializer,
-            unary_unary=auth_wrapper(handler.unary_unary)     if handler.unary_unary     else None,
-            unary_stream=auth_wrapper(handler.unary_stream)   if handler.unary_stream   else None,
-            stream_unary=auth_wrapper(handler.stream_unary)   if handler.stream_unary   else None,
-            stream_stream=auth_wrapper(handler.stream_stream) if handler.stream_stream  else None,
-        )
+        rd = handler.request_deserializer
+        rs = handler.response_serializer
+
+        if handler.unary_unary:
+            return grpc.unary_unary_rpc_method_handler(
+                auth_wrapper(handler.unary_unary), request_deserializer=rd, response_serializer=rs)
+        if handler.unary_stream:
+            return grpc.unary_stream_rpc_method_handler(
+                auth_wrapper(handler.unary_stream), request_deserializer=rd, response_serializer=rs)
+        if handler.stream_unary:
+            return grpc.stream_unary_rpc_method_handler(
+                auth_wrapper(handler.stream_unary), request_deserializer=rd, response_serializer=rs)
+        if handler.stream_stream:
+            return grpc.stream_stream_rpc_method_handler(
+                auth_wrapper(handler.stream_stream), request_deserializer=rd, response_serializer=rs)
+        return handler
 
 
 class LoggingInterceptor(grpc.ServerInterceptor):
@@ -119,46 +125,40 @@ class LoggingInterceptor(grpc.ServerInterceptor):
         return self._wrap(handler, method)
 
     def _wrap(self, handler, method):
-        """Return a new RpcMethodHandler with all non-None callables wrapped."""
+        """Return a new RpcMethodHandler with callables wrapped.
 
-        def make_wrapper(fn, is_stream_req, is_stream_resp):
-            if fn is None:
-                return None
+        grpcio provides factory functions for each call type — use those
+        instead of constructing RpcMethodHandler directly, which has changed
+        across grpcio versions.
+        """
+        rd = handler.request_deserializer
+        rs = handler.response_serializer
 
-            if not is_stream_req and not is_stream_resp:
-                # ── Unary ─────────────────────────────────────────────────────
-                def unary_wrapper(request, context):
-                    return self._call(fn, method, request, context)
-                return unary_wrapper
+        if handler.unary_unary:
+            fn = handler.unary_unary
+            def _uu(req, ctx): return self._call(fn, method, req, ctx)
+            return grpc.unary_unary_rpc_method_handler(
+                _uu, request_deserializer=rd, response_serializer=rs)
 
-            elif not is_stream_req and is_stream_resp:
-                # ── Server streaming ──────────────────────────────────────────
-                def server_stream_wrapper(request, context):
-                    return self._stream_call(fn, method, request, context)
-                return server_stream_wrapper
+        if handler.unary_stream:
+            fn = handler.unary_stream
+            def _us(req, ctx): return self._stream_call(fn, method, req, ctx)
+            return grpc.unary_stream_rpc_method_handler(
+                _us, request_deserializer=rd, response_serializer=rs)
 
-            elif is_stream_req and not is_stream_resp:
-                # ── Client streaming ──────────────────────────────────────────
-                def client_stream_wrapper(request_iterator, context):
-                    return self._call(fn, method, request_iterator, context)
-                return client_stream_wrapper
+        if handler.stream_unary:
+            fn = handler.stream_unary
+            def _su(req, ctx): return self._call(fn, method, req, ctx)
+            return grpc.stream_unary_rpc_method_handler(
+                _su, request_deserializer=rd, response_serializer=rs)
 
-            else:
-                # ── Bidirectional ─────────────────────────────────────────────
-                def bidi_wrapper(request_iterator, context):
-                    return self._stream_call(fn, method, request_iterator, context)
-                return bidi_wrapper
+        if handler.stream_stream:
+            fn = handler.stream_stream
+            def _ss(req, ctx): return self._stream_call(fn, method, req, ctx)
+            return grpc.stream_stream_rpc_method_handler(
+                _ss, request_deserializer=rd, response_serializer=rs)
 
-        return grpc.RpcMethodHandler(
-            request_streaming=handler.request_streaming,
-            response_streaming=handler.response_streaming,
-            request_deserializer=handler.request_deserializer,
-            response_serializer=handler.response_serializer,
-            unary_unary=make_wrapper(handler.unary_unary, False, False),
-            unary_stream=make_wrapper(handler.unary_stream, False, True),
-            stream_unary=make_wrapper(handler.stream_unary, True, False),
-            stream_stream=make_wrapper(handler.stream_stream, True, True),
-        )
+        return handler  # unrecognised shape — pass through unchanged
 
     def _call(self, fn, method, request, context):
         """Wrap a unary or client-streaming call with structured logging + metrics."""

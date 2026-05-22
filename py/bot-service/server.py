@@ -132,7 +132,7 @@ class BotServicer(bot_pb2_grpc.BotServiceServicer):
           - context.abort_with_status(status)     → for rich Status with details
                                                      (requires grpcio-status package)
         """
-        print(f"[BotService] GetBotStats → {stats}")
+        print(f"[BotService] GetBotStats: {stats}")
 
         # Convert Python datetime to protobuf Timestamp.
         since_ts = timestamp_pb2.Timestamp()

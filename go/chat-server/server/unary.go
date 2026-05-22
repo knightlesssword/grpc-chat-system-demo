@@ -140,10 +140,6 @@ func (s *ChatServer) GetUser(ctx context.Context, req *pb.GetUserRequest) (*pb.U
 	return user, nil
 }
 
-// GetRoomSummary is a stub for Phase 15 (aggregation pattern).
-func (s *ChatServer) GetRoomSummary(ctx context.Context, req *pb.GetRoomSummaryRequest) (*pb.RoomSummary, error) {
-	return nil, status.Errorf(codes.Unimplemented, "GetRoomSummary not yet implemented")
-}
 
 func (s *ChatServer) log(method, format string, args ...any) {
 	fmt.Printf("[ChatServer] %s: %s\n", method, fmt.Sprintf(format, args...))
